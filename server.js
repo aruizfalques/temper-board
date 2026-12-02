@@ -12,7 +12,7 @@ const PUBLIC_DIR = path.join(__dirname, 'public');
 const IDLE_MS = 6 * 60 * 60e3;          // una clase sin actividad se borra a las 6 horas
 const MAX_BODY = 4e6;                   // 4 MB por mensaje
 
-// clase: { key, doc, seq, open, text, clients:Set<res>, last }
+// clase: { key, doc, seq, open, text, clients:Set<res>, pres:Map<cid,popup>, last }
 const classes = new Map();
 
 // ---- misma lógica de parches que la página ----
@@ -83,11 +83,11 @@ const server = http.createServer(async (req, res) => {
       const b = await body(req);
       const c = code(), key = crypto.randomBytes(16).toString('hex');
       classes.set(c, { key, doc: { tiles: [], strokes: [], arrows: [], notes: [] }, seq: 0, open: true,
-        text: typeof b.text === 'string' ? b.text.slice(0, 500000) : '', clients: new Set(), last: Date.now() });
+        text: typeof b.text === 'string' ? b.text.slice(0, 500000) : '', clients: new Set(), pres: new Map(), last: Date.now() });
       return send(res, 200, { code: c, key });
     }
 
-    const m = p.match(/^\/api\/live\/([A-Z0-9]{6})(\/stream|\/patch|\/text|\/settings|\/end)$/i);
+    const m = p.match(/^\/api\/live\/([A-Z0-9]{6})(\/stream|\/patch|\/text|\/presence|\/settings|\/end)$/i);
     if (!m) return send(res, 404, { error: 'unknown endpoint' });
     const cl = classes.get(m[1].toUpperCase());
     if (!cl) return send(res, 404, { error: 'La clase no existe o ha caducado.' });
@@ -97,13 +97,19 @@ const server = http.createServer(async (req, res) => {
     if (action === '/stream' && req.method === 'GET') {
       res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-store', Connection: 'keep-alive', 'X-Accel-Buffering': 'no' });
       res.write('retry: 2000\n\n');
+      const cid = String(url.searchParams.get('cid') || '').slice(0, 40);
       cl.clients.add(res);
       push(res, { init: { set: { ...cl.doc, tiles: undefined, strokes: undefined, arrows: undefined, notes: undefined },
         tiles: { up: cl.doc.tiles, del: [] }, strokes: { up: cl.doc.strokes, del: [] }, arrows: { up: cl.doc.arrows, del: [] }, notes: { up: cl.doc.notes, del: [] } },
         seq: cl.seq, open: cl.open, text: cl.text });
+      if (cl.pres.size) push(res, { presAll: [...cl.pres.values()] });
       broadcast(cl, { n: cl.clients.size });
       const ping = setInterval(() => res.write(': ping\n\n'), 20e3);
-      req.on('close', () => { clearInterval(ping); cl.clients.delete(res); broadcast(cl, { n: cl.clients.size }); });
+      req.on('close', () => {
+        clearInterval(ping); cl.clients.delete(res);
+        if (cid && cl.pres.delete(cid)) broadcast(cl, { pres: { cid, gone: true } });
+        broadcast(cl, { n: cl.clients.size });
+      });
       return;
     }
 
@@ -117,6 +123,14 @@ const server = http.createServer(async (req, res) => {
       cl.seq++; cl.last = Date.now();
       broadcast(cl, { seq: cl.seq, cid: String(b.cid || ''), patch: b.patch });
       return send(res, 200, { seq: cl.seq });
+    }
+    // los popups de análisis que alguien tiene abiertos (no se guardan en la pizarra)
+    if (action === '/presence' && req.method === 'POST') {
+      const cid = String(b.cid || '').slice(0, 40); if (!cid) return send(res, 400, { error: 'cid' });
+      const pres = { cid, role: b.role === 'host' ? 'host' : 'guest', state: b.state || null };
+      if (pres.state) cl.pres.set(cid, pres); else cl.pres.delete(cid);
+      broadcast(cl, { pres });
+      return send(res, 200, { ok: true });
     }
     // el texto base compartido
     if (action === '/text' && req.method === 'POST') {
